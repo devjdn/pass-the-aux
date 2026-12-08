@@ -1,8 +1,22 @@
 import { describe, expect, test } from "vite-plus/test";
-import type { RoomCode } from "#lib/room/code.ts";
+import {
+  generateRoomCode,
+  isRoomCode,
+  parseRoomCode,
+  ROOM_CODE_CHARS,
+  ROOM_CODE_LENGTH,
+  type RoomCode,
+} from "#lib/room/code.ts";
 import { ConnectionStatus } from "#lib/room/connection.ts";
-import type { MemberId } from "#lib/room/identity.ts";
-import { createRoom, expireStale, joinRoom, leaveRoom, setConnection } from "#lib/room/room.ts";
+import { createCredentials, type MemberId } from "#lib/room/identity.ts";
+import {
+  createRoom,
+  expireStale,
+  joinRoom,
+  leaveRoom,
+  nextExpiryAt,
+  setConnection,
+} from "#lib/room/room.ts";
 import type { Member, Room, RoomConfig, RoomResult } from "#lib/room/types.ts";
 
 const T0 = 1000;
@@ -60,6 +74,21 @@ function setRole(room: Room, memberId: string, role: Member["role"]): Room {
 // Joins each id as a guest, one ms apart, so joinedAt follows argument order
 function joinAll(room: Room, ...ids: string[]): Room {
   return ids.reduce((r, g, i) => unwrap(joinRoom(r, id(g), g, T0 + 1 + i)), room);
+}
+
+const GRACE = 1000;
+const reconnecting = () =>
+  setStatus(fresh({ reconnectGraceMs: GRACE, maxMembers: 2 }), "h", ConnectionStatus.Reconnecting); // setStatus leaves statusChangedAt at T0
+
+function reconnectingHost() {
+  const room = fresh({ reconnectGraceMs: GRACE });
+  const hostId = Object.keys(room.members)[0] as MemberId;
+  const reconnecting = unwrap(setConnection(room, hostId, ConnectionStatus.Reconnecting, 5_000));
+
+  const deadline = nextExpiryAt(reconnecting);
+  if (deadline === null) throw new Error("Expected a deadline for a reconnecting host");
+
+  return { room: reconnecting, hostId, deadline };
 }
 
 describe("createRoom", () => {
@@ -329,14 +358,6 @@ describe("leaveRoom", () => {
 });
 
 describe("expireStale", () => {
-  const GRACE = 1000;
-  const reconnecting = () =>
-    setStatus(
-      fresh({ reconnectGraceMs: GRACE, maxMembers: 2 }),
-      "h",
-      ConnectionStatus.Reconnecting,
-    ); // setStatus leaves statusChangedAt at T0
-
   test("Doesn't expire a member one ms before the grace period ends", () => {
     const room = reconnecting();
     expect(expireStale(room, T0 + GRACE - 1)).toBe(room);
@@ -368,6 +389,81 @@ describe("expireStale", () => {
     expect(joinRoom(expired, id("g2"), "Two", T0 + 3 + GRACE)).toMatchObject({
       ok: true,
     });
+  });
+});
+
+describe("nextExpiryAt", () => {
+  test("No reconnecting members returns null", () => {
+    expect(nextExpiryAt(fresh({ reconnectGraceMs: GRACE }))).toBe(null);
+  });
+
+  test("One reconnecting member", () => {
+    const room = fresh({ reconnectGraceMs: GRACE });
+    const hostId = Object.keys(room.members)[0] as MemberId;
+    const T = 5_000;
+
+    const result = setConnection(room, hostId, ConnectionStatus.Reconnecting, T);
+    if (!result.ok) throw new Error(result.message);
+
+    expect(nextExpiryAt(result.room)).toBe(T + GRACE);
+  });
+
+  test("Several reconnecting members", () => {
+    let room = fresh({ reconnectGraceMs: GRACE });
+    const hostId = Object.keys(room.members)[0] as MemberId;
+    const guestA = createCredentials().memberId;
+    const guestB = createCredentials().memberId;
+
+    room = unwrap(joinRoom(room, guestA, "A", 100));
+    room = unwrap(joinRoom(room, guestB, "B", 100));
+
+    room = unwrap(setConnection(room, hostId, ConnectionStatus.Reconnecting, 2_000));
+    room = unwrap(setConnection(room, guestA, ConnectionStatus.Reconnecting, 500));
+    room = unwrap(setConnection(room, guestB, ConnectionStatus.Reconnecting, 1_500));
+
+    expect(nextExpiryAt(room)).toBe(500 + GRACE);
+  });
+
+  test("Connected and disconnected members", () => {
+    let room = fresh({ reconnectGraceMs: GRACE });
+    const hostId = Object.keys(room.members)[0] as MemberId;
+    const guestA = createCredentials().memberId;
+    const guestB = createCredentials().memberId;
+
+    room = unwrap(joinRoom(room, guestA, "A", 100));
+    room = unwrap(joinRoom(room, guestB, "B", 100));
+
+    room = unwrap(setConnection(room, hostId, ConnectionStatus.Connected, 2_000));
+    room = unwrap(setConnection(room, guestA, ConnectionStatus.Reconnecting, 500));
+    room = unwrap(setConnection(room, guestB, ConnectionStatus.Disconnected, 1_500));
+
+    expect(nextExpiryAt(room)).toBe(500 + GRACE);
+  });
+
+  test("A closed room", () => {
+    const room = fresh({ reconnectGraceMs: GRACE });
+    const hostId = Object.keys(room.members)[0] as MemberId;
+    const reconnecting = unwrap(setConnection(room, hostId, ConnectionStatus.Reconnecting, 5_000));
+
+    expect(nextExpiryAt({ ...reconnecting, closed: true })).toBe(null);
+  });
+});
+
+describe("nextExpiryAt and expireStale agree", () => {
+  test("A member is expired exactly at the deadline nextExpiryAt reports", () => {
+    const { room, hostId, deadline } = reconnectingHost();
+
+    const result = expireStale(room, deadline);
+
+    expect(result.members[hostId]?.connected).toBe(ConnectionStatus.Disconnected);
+  });
+
+  test("A member is still reconnecting one millisecond before that deadline", () => {
+    const { room, hostId, deadline } = reconnectingHost();
+
+    const result = expireStale(room, deadline - 1);
+
+    expect(result.members[hostId]?.connected).toBe(ConnectionStatus.Reconnecting);
   });
 });
 
@@ -428,5 +524,53 @@ describe("host leave policy: promote", () => {
     expect(room.members[id("h")]?.role).toBe("guest");
     const hosts = Object.values(room.members).filter((m) => m.role === "host");
     expect(hosts).toHaveLength(1);
+  });
+});
+
+describe("generateRoomCode", () => {
+  test("always produces a valid code", () => {
+    for (let i = 0; i < 5000; i++) {
+      const code = generateRoomCode();
+      expect(code).toHaveLength(ROOM_CODE_LENGTH);
+      expect(isRoomCode(code)).toBe(true);
+    }
+  });
+
+  test("only uses characters from the alphabet", () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 5000; i++) {
+      for (const char of generateRoomCode()) seen.add(char);
+    }
+    for (const char of seen) {
+      expect(ROOM_CODE_CHARS).toContain(char);
+    }
+  });
+
+  test("produces varied codes", () => {
+    const codes = new Set(Array.from({ length: 1000 }, generateRoomCode));
+    expect(codes.size).toBeGreaterThan(990);
+  });
+});
+
+describe("parseRoomCode", () => {
+  test("normalises case and whitespace", () => {
+    expect(parseRoomCode(" abc23k ")).toBe("ABC23K");
+  });
+
+  test("rejects the wrong length", () => {
+    expect(parseRoomCode("ABC23")).toBeNull();
+    expect(parseRoomCode("ABC23KK")).toBeNull();
+    expect(parseRoomCode("")).toBeNull();
+  });
+
+  test("rejects ambiguous characters", () => {
+    for (const bad of ["0BC23K", "OBC23K", "1BC23K", "IBC23K"]) {
+      expect(parseRoomCode(bad)).toBeNull();
+    }
+  });
+
+  test("rejects punctuation and inner whitespace", () => {
+    expect(parseRoomCode("ABC-23")).toBeNull();
+    expect(parseRoomCode("AB C23")).toBeNull();
   });
 });

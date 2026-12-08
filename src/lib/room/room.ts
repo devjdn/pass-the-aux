@@ -223,3 +223,16 @@ export function expireStale(room: Room, now: number): Room {
 
   return next;
 }
+
+export function nextExpiryAt(room: Room): number | null {
+  if (room.closed) return null;
+
+  const connecting = Object.values(room.members).filter(
+    (m) => m.connected === ConnectionStatus.Reconnecting,
+  );
+  if (!connecting.length) return null;
+
+  const earliest = connecting.reduce((a, b) => (a.statusChangedAt <= b.statusChangedAt ? a : b));
+
+  return earliest.statusChangedAt + room.config.reconnectGraceMs;
+}

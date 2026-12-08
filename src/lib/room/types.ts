@@ -39,7 +39,8 @@ export type RoomErrorCode =
   | "invalid_name"
   | "not_found"
   | "forbidden"
-  | "rejoin_required";
+  | "rejoin_required"
+  | "invalid_token";
 
 export type RoomResult =
   | { ok: true; room: Room }

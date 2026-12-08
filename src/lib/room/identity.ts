@@ -11,3 +11,12 @@ export interface MemberCredentials {
   memberId: MemberId;
   token: MemberToken;
 }
+
+export function createCredentials(): MemberCredentials {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return {
+    memberId: crypto.randomUUID() as MemberId,
+    token: token as MemberToken,
+  };
+}

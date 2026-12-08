@@ -1,0 +1,235 @@
+import {
+  getServerByName,
+  routePartykitRequest,
+  Server,
+  WSMessage,
+  type Connection,
+} from "partyserver";
+import type { RoomErrorCode, Room as RoomState } from "../../src/lib/room/types";
+import { generateRoomCode, isRoomCode, RoomCode } from "../../src/lib/room/code";
+import {
+  createCredentials,
+  MemberCredentials,
+  type MemberId,
+  type MemberToken,
+} from "../../src/lib/room/identity";
+import { createRoom, setConnection, joinRoom } from "../../src/lib/room/room";
+import { ConnectionStatus } from "../../src/lib/room/connection";
+import {
+  type CreateRoomResponse,
+  parseClientMessage,
+  type ClientMessage,
+  type ErrorCode,
+  type ServerMessage,
+} from "../../src/lib/room/protocol";
+import { hashToken } from "./tokens";
+import { can } from "../../src/lib/room/permissions";
+
+const MAX_MESSAGE_CHARS = 2_000;
+const tokenKey = async (token: MemberToken) => `token:${await hashToken(token)}`;
+const MAX_CODE_ATTEMPTS = 5;
+const json = (body: unknown, status = 200) => Response.json(body, { status });
+
+export type InitResult =
+  | { ok: true; credentials: MemberCredentials }
+  | { ok: false; code: "code_taken" | RoomErrorCode; message: string };
+
+export class Room extends Server {
+  static options = { hibernate: true };
+
+  room: RoomState | null = null;
+
+  private readonly connecting = new Set<Connection["id"]>();
+
+  async onStart() {
+    this.room = (await this.ctx.storage.get<RoomState>("room")) ?? null;
+  }
+
+  private send(connection: Connection, message: ServerMessage) {
+    connection.send(JSON.stringify(message));
+  }
+
+  private sendError(connection: Connection, code: ErrorCode, message: string) {
+    this.send(connection, { type: "error", code, message });
+  }
+
+  private checkMemberIdOf(connection: Connection): MemberId | null {
+    const state = connection.state as { memberId?: MemberId } | null;
+    if (!state) return null;
+    return state.memberId ?? null;
+  }
+
+  private async save(next: RoomState) {
+    this.room = next;
+    await this.ctx.storage.put("room", next);
+  }
+
+  async init(input: {
+    roomCode: RoomCode;
+    roomName: string;
+    hostName: string;
+  }): Promise<InitResult> {
+    if (this.room) return { ok: false, code: "code_taken", message: "Room code already in use" };
+
+    const credentials = createCredentials();
+    const now = Date.now();
+    const created = createRoom({
+      code: input.roomCode,
+      name: input.roomName,
+      hostId: credentials.memberId,
+      hostName: input.hostName,
+      now,
+    });
+
+    if (!created.ok) return { ok: false, code: created.code, message: created.message };
+
+    const pending = setConnection(
+      created.room,
+      credentials.memberId,
+      ConnectionStatus.Reconnecting,
+      now,
+    );
+    if (!pending.ok) return { ok: false, code: pending.code, message: pending.message };
+
+    this.room = pending.room;
+
+    try {
+      await this.ctx.storage.put({
+        room: pending.room,
+        [await tokenKey(credentials.token)]: credentials.memberId,
+      });
+    } catch (error) {
+      this.room = null;
+      throw error;
+    }
+
+    return { ok: true, credentials };
+  }
+
+  onConnect(connection: Connection) {
+    if (!this.room) {
+      this.sendError(connection, "not_found", "No matching room exists.");
+      connection.close(4004, "room not found");
+    }
+  }
+
+  async onMessage(connection: Connection, raw: WSMessage) {
+    if (typeof raw !== "string" || raw.length > MAX_MESSAGE_CHARS) {
+      return this.sendError(connection, "invalid_message", "Invalid message.");
+    }
+
+    const msg = parseClientMessage(raw);
+    if (!msg) {
+      return this.sendError(connection, "invalid_message", "Invalid message.");
+    }
+    if (!this.room) return this.sendError(connection, "not_found", "Couldn't find that room.");
+
+    if (msg.type === "join") return this.handleJoin(connection, msg);
+
+    const memberId = this.checkMemberIdOf(connection);
+    const member = memberId ? this.room.members[memberId] : undefined;
+    if (!member) return this.sendError(connection, "not_joined", "User hasn't joined.");
+    if (!can(member.role, msg.type))
+      return this.sendError(connection, "forbidden", "You can't do this action.");
+
+    // finish the other message types!! DO NOT FORGET!!
+  }
+
+  private async handleJoin(connection: Connection, msg: Extract<ClientMessage, { type: "join" }>) {
+    if (this.checkMemberIdOf(connection) || this.connecting.has(connection.id)) {
+      return this.sendError(connection, "invalid_message", "Already joined this room.");
+    }
+
+    this.connecting.add(connection.id);
+
+    try {
+      let credentials: MemberCredentials | null = null;
+
+      if (msg.token !== undefined) {
+        const memberId = await this.ctx.storage.get<MemberId>(await tokenKey(msg.token));
+        if (!memberId)
+          return this.sendError(connection, "invalid_token", "No member found with this token.");
+
+        credentials = { memberId, token: msg.token };
+      }
+
+      const isResume = credentials !== null;
+      credentials ??= createCredentials();
+      const newTokenKey = isResume ? null : await tokenKey(credentials.token);
+
+      const room = this.room;
+      if (!room) return this.sendError(connection, "not_found", "Cannot find room.");
+      const result = joinRoom(room, credentials.memberId, msg.name, Date.now());
+      if (!result.ok) return this.sendError(connection, result.code, result.message);
+      this.room = result.room;
+
+      try {
+        await this.ctx.storage.put(
+          newTokenKey
+            ? { room: result.room, [newTokenKey]: credentials.memberId }
+            : { room: result.room },
+        );
+      } catch (error) {
+        this.room = room;
+        throw error;
+      }
+
+      connection.setState({ memberId: credentials.memberId });
+      for (const other of this.getConnections()) {
+        if (other.id !== connection.id && this.checkMemberIdOf(other) === credentials.memberId) {
+          other.close(4001, "replaced by a newer connection");
+        }
+      }
+
+      this.send(connection, { type: "joined", credentials, room: result.room });
+      this.broadcast(JSON.stringify({ type: "state", room: result.room } satisfies ServerMessage), [
+        connection.id,
+      ]);
+    } finally {
+      this.connecting.delete(connection.id);
+    }
+  }
+}
+
+async function handleCreateRoom(request: Request, env: Env): Promise<Response> {
+  const body = (await request.json().catch(() => null)) as {
+    roomName?: unknown;
+    hostName?: unknown;
+  } | null;
+  if (typeof body?.roomName !== "string" || typeof body?.hostName !== "string") {
+    return json({ error: "invalid_request" }, 400);
+  }
+
+  for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+    const code = generateRoomCode();
+    const stub = await getServerByName(env.Room, code);
+    const result = await stub.init({
+      roomCode: code,
+      roomName: body.roomName,
+      hostName: body.hostName,
+    });
+
+    if (result.ok)
+      return json({ code, credentials: result.credentials } satisfies CreateRoomResponse, 201);
+    if (result.code !== "code_taken")
+      return json({ error: result.code, message: result.message }, 400);
+  }
+
+  return json({ error: "no_free_code" }, 503);
+}
+
+export default {
+  async fetch(request: Request, env: Env) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/api/rooms") {
+      return handleCreateRoom(request, env);
+    }
+
+    return (
+      (await routePartykitRequest(request, env, {
+        onBeforeConnect: (_req, lobby) =>
+          isRoomCode(lobby.name) ? undefined : new Response("Bad Room Code", { status: 400 }),
+      })) ?? new Response("Not Found", { status: 404 })
+    );
+  },
+} satisfies ExportedHandler<Env>;
