@@ -13,7 +13,16 @@ import {
   type MemberId,
   type MemberToken,
 } from "../../src/lib/room/identity";
-import { createRoom, setConnection, joinRoom } from "../../src/lib/room/room";
+import {
+  createRoom,
+  setConnection,
+  joinRoom,
+  nextExpiryAt,
+  expireStale,
+  setLocked,
+  setRole,
+  leaveRoom,
+} from "../../src/lib/room/room";
 import { ConnectionStatus } from "../../src/lib/room/connection";
 import {
   type CreateRoomResponse,
@@ -69,9 +78,13 @@ export class Room extends Server {
     roomName: string;
     hostName: string;
   }): Promise<InitResult> {
+    const credentials = createCredentials();
+    const hostTokenKey = await tokenKey(credentials.token);
+
     if (this.room) return { ok: false, code: "code_taken", message: "Room code already in use" };
 
-    const credentials = createCredentials();
+    const graceMs = Number(this.env.RECONNECT_GRACE_MS) || 30_000;
+
     const now = Date.now();
     const created = createRoom({
       code: input.roomCode,
@@ -79,8 +92,10 @@ export class Room extends Server {
       hostId: credentials.memberId,
       hostName: input.hostName,
       now,
+      config: {
+        reconnectGraceMs: graceMs,
+      },
     });
-
     if (!created.ok) return { ok: false, code: created.code, message: created.message };
 
     const pending = setConnection(
@@ -91,19 +106,39 @@ export class Room extends Server {
     );
     if (!pending.ok) return { ok: false, code: pending.code, message: pending.message };
 
-    this.room = pending.room;
-
-    try {
-      await this.ctx.storage.put({
-        room: pending.room,
-        [await tokenKey(credentials.token)]: credentials.memberId,
-      });
-    } catch (error) {
-      this.room = null;
-      throw error;
-    }
+    await this.commit(pending.room, { [hostTokenKey]: credentials.memberId });
 
     return { ok: true, credentials };
+  }
+
+  private async scheduleAlarm(room?: RoomState): Promise<void> {
+    if (!room) return;
+
+    const when = nextExpiryAt(room);
+
+    if (when !== null) {
+      await this.ctx.storage.setAlarm(when);
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
+
+  private async commit(
+    next: RoomState,
+    extra: Record<string, unknown> = {},
+    removeKeys: string[] = [],
+  ) {
+    this.room = next;
+
+    try {
+      const writes: Promise<unknown>[] = [this.ctx.storage.put({ room: next, ...extra })];
+      if (removeKeys.length > 0) writes.push(this.ctx.storage.delete(removeKeys));
+      await Promise.all(writes);
+    } catch (error) {
+      this.ctx.abort("storage write failed");
+      throw error;
+    }
+    await this.scheduleAlarm(next);
   }
 
   onConnect(connection: Connection) {
@@ -132,7 +167,16 @@ export class Room extends Server {
     if (!can(member.role, msg.type))
       return this.sendError(connection, "forbidden", "You can't do this action.");
 
-    // finish the other message types!! DO NOT FORGET!!
+    switch (msg.type) {
+      case "leave":
+        return this.handleLeave(connection, member.id);
+      case "presence":
+        return this.handlePresence(connection, member.id, msg);
+      case "room:lock":
+        return this.handleLock(connection, msg);
+      case "member:role":
+        return this.handleRole(connection, msg);
+    }
   }
 
   private async handleJoin(connection: Connection, msg: Extract<ClientMessage, { type: "join" }>) {
@@ -159,20 +203,14 @@ export class Room extends Server {
 
       const room = this.room;
       if (!room) return this.sendError(connection, "not_found", "Cannot find room.");
+
       const result = joinRoom(room, credentials.memberId, msg.name, Date.now());
       if (!result.ok) return this.sendError(connection, result.code, result.message);
-      this.room = result.room;
 
-      try {
-        await this.ctx.storage.put(
-          newTokenKey
-            ? { room: result.room, [newTokenKey]: credentials.memberId }
-            : { room: result.room },
-        );
-      } catch (error) {
-        this.room = room;
-        throw error;
-      }
+      await this.commit(
+        result.room,
+        newTokenKey ? { [newTokenKey]: credentials.memberId } : undefined,
+      );
 
       connection.setState({ memberId: credentials.memberId });
       for (const other of this.getConnections()) {
@@ -187,6 +225,136 @@ export class Room extends Server {
       ]);
     } finally {
       this.connecting.delete(connection.id);
+    }
+  }
+
+  private async handlePresence(
+    connection: Connection,
+    memberId: MemberId,
+    msg: Extract<ClientMessage, { type: "presence" }>,
+  ) {
+    const room = this.room;
+    if (!room) return this.sendError(connection, "not_found", "Cannot find room.");
+
+    const result = setConnection(room, memberId, msg.status, Date.now());
+    if (!result.ok) return this.sendError(connection, result.code, result.message);
+    const next = result.room;
+
+    await this.commit(next);
+    this.broadcast(JSON.stringify({ type: "state", room: next } satisfies ServerMessage));
+  }
+
+  private async handleLock(
+    connection: Connection,
+    msg: Extract<ClientMessage, { type: "room:lock" }>,
+  ) {
+    const room = this.room;
+    if (!room) return this.sendError(connection, "not_found", "Cannot find room.");
+
+    const result = setLocked(room, !msg.joinable);
+    if (!result.ok) return this.sendError(connection, result.code, result.message);
+
+    const next = result.room;
+
+    await this.commit(next);
+    this.broadcast(JSON.stringify({ type: "state", room: next } satisfies ServerMessage));
+  }
+
+  private async handleRole(
+    connection: Connection,
+    msg: Extract<ClientMessage, { type: "member:role" }>,
+  ) {
+    const room = this.room;
+    if (!room) return this.sendError(connection, "not_found", "Cannot find room.");
+
+    const result = setRole(room, msg.memberId, msg.role);
+    if (!result.ok) return this.sendError(connection, result.code, result.message);
+
+    const next = result.room;
+
+    await this.commit(next);
+    this.broadcast(JSON.stringify({ type: "state", room: next } satisfies ServerMessage));
+  }
+
+  private async handleLeave(connection: Connection, memberId: MemberId) {
+    const tokens = await this.ctx.storage.list<MemberId>({ prefix: "token:" });
+    const tokenKeys = [...tokens].filter(([, id]) => id === memberId).map(([key]) => key);
+
+    const room = this.room;
+    if (!room) return this.sendError(connection, "not_found", "Cannot find room.");
+
+    const result = leaveRoom(room, memberId, Date.now());
+    if (!result.ok) return this.sendError(connection, result.code, result.message);
+    const next = result.room;
+
+    // Host left under the "close" policy
+    if (next.closed) return this.closeAndWipe(next);
+
+    await this.commit(next, {}, tokenKeys);
+
+    // Clear each socket's member id first, so onClose ignores it
+    for (const other of this.getConnections()) {
+      if (this.checkMemberIdOf(other) !== memberId) continue;
+      other.setState(null);
+      other.close(4002, "Left the room");
+    }
+
+    this.broadcast(JSON.stringify({ type: "state", room: next } satisfies ServerMessage));
+  }
+
+  async onClose(connection: Connection) {
+    const id = this.checkMemberIdOf(connection);
+    const room = this.room;
+    if (!id || !room || room.closed) return;
+
+    for (const other of this.getConnections()) {
+      if (other.id !== connection.id && this.checkMemberIdOf(other) === id) return;
+    }
+
+    const result = setConnection(room, id, ConnectionStatus.Reconnecting, Date.now());
+    if (!result.ok) return console.error(result.message);
+
+    await this.commit(result.room);
+    this.broadcast(JSON.stringify({ type: "state", room: result.room } satisfies ServerMessage));
+  }
+
+  async onAlarm() {
+    const room = this.room;
+    if (!room || room.closed) return;
+
+    const next = expireStale(room, Date.now());
+    if (next === room) return this.scheduleAlarm(room);
+    if (next.closed) return this.closeAndWipe(next);
+
+    const expired = new Set<MemberId>(
+      (Object.keys(next.members) as MemberId[]).filter(
+        (id) =>
+          room.members[id]?.connected !== ConnectionStatus.Disconnected &&
+          next.members[id]?.connected === ConnectionStatus.Disconnected,
+      ),
+    );
+
+    const tokens = await this.ctx.storage.list<MemberId>({ prefix: "token:" });
+    const staleKeys = [...tokens].filter(([, id]) => expired.has(id)).map(([key]) => key);
+
+    await this.commit(next, undefined, staleKeys);
+    this.broadcast(JSON.stringify({ type: "state", room: next } satisfies ServerMessage));
+  }
+
+  private async closeAndWipe(next: RoomState) {
+    this.broadcast(JSON.stringify({ type: "state", room: next } satisfies ServerMessage));
+    this.room = null; // before closing sockets, so each onClose hits its guard and returns
+
+    for (const socket of this.getConnections()) {
+      socket.close(1000, "Room closed");
+    }
+
+    try {
+      await this.ctx.storage.deleteAll();
+      await this.ctx.storage.deleteAlarm();
+    } catch (error) {
+      this.ctx.abort("failed to clear closed room");
+      throw error;
     }
   }
 }

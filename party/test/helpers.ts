@@ -1,8 +1,9 @@
-import { exports } from "cloudflare:workers";
+import { exports, env } from "cloudflare:workers";
 import type { RoomCode } from "../../src/lib/room/code";
 import type { CreateRoomResponse, ServerMessage } from "../../src/lib/room/protocol";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 
-const NEXT_TIMEOUT_MS = 1_000;
+const NEXT_TIMEOUT_MS = 50;
 const openSockets = new Set<WebSocket>();
 
 export async function createTestRoom(roomName = "Test Room", hostName = "Host") {
@@ -70,6 +71,7 @@ export async function connect(code: RoomCode) {
 
   return {
     send: (message: unknown) => ws.send(JSON.stringify(message)),
+    close: (code = 1000, reason?: string) => ws.close(code, reason),
     next,
     expectNext,
     closed,
@@ -85,4 +87,19 @@ export function closeAllSockets() {
     }
   }
   openSockets.clear();
+}
+
+export async function getAlarm(code: RoomCode) {
+  const stub = env.Room.get(env.Room.idFromName(code));
+  return runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+}
+
+// NOTE TO SELF: dont ever let this change from the number in the vitest config
+export const GRACE_MS = 200;
+
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function runAlarm(code: RoomCode) {
+  const stub = env.Room.get(env.Room.idFromName(code));
+  await runDurableObjectAlarm(stub);
 }

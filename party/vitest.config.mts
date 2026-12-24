@@ -7,6 +7,11 @@ export default defineConfig({
       wrangler: {
         configPath: "./wrangler.jsonc",
       },
+      miniflare: {
+        bindings: {
+          RECONNECT_GRACE_MS: "200",
+        },
+      },
     }),
   ],
   test: {

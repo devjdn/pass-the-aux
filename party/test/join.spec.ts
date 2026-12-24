@@ -26,3 +26,22 @@ describe("Joining a room", () => {
     expect(Object.keys(joined.room.members)).toHaveLength(2);
   });
 });
+
+test("Rejects an unknown token", async () => {
+  const { code } = await createTestRoom();
+  const socket = await connect(code);
+  socket.send({ type: "join", name: "Guest", token: "not-a-real-token" });
+
+  expect(await socket.expectNext("error")).toMatchObject({ code: "invalid_token" });
+});
+
+test("Rejects a second join on the same socket", async () => {
+  const { code } = await createTestRoom();
+  const socket = await connect(code);
+  socket.send({ type: "join", name: "Guest" });
+  socket.send({ type: "join", name: "Guest" });
+
+  // Order isn't guaranteed: the rejection is immediate, the join waits on storage
+  const types = [(await socket.next()).type, (await socket.next()).type].sort();
+  expect(types).toEqual(["error", "joined"]);
+});

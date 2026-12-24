@@ -1,7 +1,7 @@
 import type { RoomCode } from "./code";
 import { ConnectionStatus } from "./connection";
 import type { MemberId } from "./identity";
-import type { Member, Room, RoomConfig, RoomErrorCode, RoomResult } from "./types";
+import type { Member, Role, Room, RoomConfig, RoomErrorCode, RoomResult } from "./types";
 
 export const DEFAULT_ROOM_CONFIG: RoomConfig = {
   maxMembers: 20,
@@ -193,6 +193,27 @@ export function setConnection(
   }
 
   return ok(markStatus(room, member, status, now));
+}
+
+export function setLocked(room: Room, locked: boolean): RoomResult {
+  if (room.closed) return fail("room_closed", "This room has closed.");
+
+  return ok({ ...room, joinable: !locked });
+}
+
+export function setRole(room: Room, targetId: MemberId, role: Role): RoomResult {
+  if (room.closed) return fail("room_closed", "This room has closed.");
+
+  const target = room.members[targetId];
+  if (!target) return fail("not_found", "Couldn't find that member.");
+  if (target.role === "host" || role === "host") {
+    return fail("forbidden", "The host role can't be changed.");
+  }
+
+  return ok({
+    ...room,
+    members: { ...room.members, [targetId]: { ...target, role } },
+  });
 }
 
 export function leaveRoom(room: Room, memberId: MemberId, now: number): RoomResult {
