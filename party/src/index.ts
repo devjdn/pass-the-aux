@@ -33,6 +33,7 @@ import {
 } from "../../src/lib/room/protocol";
 import { hashToken } from "./tokens";
 import { can } from "../../src/lib/room/permissions";
+import { corsHeaders, preflight } from "./cors";
 
 const MAX_MESSAGE_CHARS = 2_000;
 const tokenKey = async (token: MemberToken) => `token:${await hashToken(token)}`;
@@ -389,8 +390,17 @@ async function handleCreateRoom(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname === "/api/rooms") {
-      return handleCreateRoom(request, env);
+    if (url.pathname === "/api/rooms") {
+      if (request.method === "OPTIONS") return preflight(env.ALLOWED_ORIGIN);
+
+      if (request.method === "POST") {
+        const result = await handleCreateRoom(request, env);
+        const response = new Response(result.body, result);
+        for (const [name, value] of Object.entries(corsHeaders(env.ALLOWED_ORIGIN))) {
+          response.headers.set(name, value);
+        }
+        return response;
+      }
     }
 
     return (
